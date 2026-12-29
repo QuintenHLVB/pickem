@@ -10,6 +10,7 @@ const TABS = {
     'label', 'tv', 'line', 'state', 'detail', 'awayScore', 'homeScore', 'winner', 'override'],
   Picks: ['slateId', 'playerId', 'updatedAt', 'by', 'picks', 'readable'],
   Points: ['season', 'label', 'order', 'playerId', 'points'],
+  Lines: ['week', 'home', 'away', 'spread'],
   Log: ['when', 'who', 'what']
 };
 const FEED = 'https://ncaa-api.henrygd.me/scoreboard/football/fbs/';
@@ -43,7 +44,16 @@ function tick() { refreshAll_(false); }
 function refreshNow() { refreshAll_(true); }
 
 /* ---------- sheet helpers ---------- */
-function sheet_(tab) { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(tab); }
+function sheet_(tab) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(tab);
+  if (!sh) {
+    sh = ss.insertSheet(tab);
+    sh.getRange(1, 1, sh.getMaxRows(), TABS[tab].length).setNumberFormat('@');
+    sh.getRange(1, 1, 1, TABS[tab].length).setValues([TABS[tab]]).setFontWeight('bold');
+  }
+  return sh;
+}
 function read_(tab) {
   const cols = TABS[tab], sh = sheet_(tab), n = sh.getLastRow() - 1;
   if (n < 1) return [];
@@ -118,7 +128,7 @@ function fullName_(n) {
   const known = {'Southern California': 'USC', 'Miami (FL)': 'Miami'};
   if (known[n]) return known[n];
   return n.replace(/ St\.$/, ' State').replace(/ Mich\.$/, ' Michigan').replace(/ Ky\.$/, ' Kentucky').replace(/ Tenn\.$/, ' Tennessee').replace(/ Ill\.$/, ' Illinois')
-    .replace(/^Fla\. /, 'Florida ').replace(/^Ga\. /, 'Georgia ').replace(/^La\. /, 'Louisiana ').replace(/ Ala\.$/, ' Alabama').replace(/ Miss\.$/, ' Miss');
+    .replace(/^Fla\. /, 'Florida ').replace(/^Ga\. /, 'Georgia ').replace(/^La\. /, 'Louisiana ').replace(/ Ala\.$/, ' Alabama').replace(/ Miss\.$/, ' Miss').replace(/ Fla\.$/, ' Florida').replace(/ Ariz\.$/, ' Arizona').replace(/ La\.$/, ' Louisiana').replace(/ Mo\. State$/, ' Missouri State');
 }
 function parseGame_(g) {
   if (!g || !g.away || !g.home || !g.away.names.short || !g.home.names.short) return null;
@@ -142,6 +152,56 @@ function parseGame_(g) {
   };
 }
 
+/* ---------- spreads: CollegeFootballData.com, with a free key the commissioner enters ---------- */
+function nameKey_(n) {
+  const k = String(n).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/^#\d+ /, '').replace(/ St\.?$/, ' State').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const same = {miamifl: 'miami', southerncalifornia: 'usc', umass: 'massachusetts', appalachianstate: 'appstate', ulmonroe: 'ulm', armywestpoint: 'army', cal: 'california', northernillinois: 'niu', floridainternational: 'fiu'};
+  return same[k] || k;
+}
+function spreadText_(home, away, spread) {
+  const n = Number(spread);
+  if (spread === '' || spread === null || spread === undefined || isNaN(n)) return '';
+  return n === 0 ? 'Even' : (n < 0 ? home : away) + ' -' + Math.abs(n);
+}
+/** Adds a spread to each game. A team plays once a week, so matching either side is enough. */
+function addSpreads_(games, weeks) {
+  const key = PropertiesService.getScriptProperties().getProperty('spreadKey');
+  let rows = read_('Lines').filter(x => weeks.indexOf(x.week) >= 0), problem = '';
+  if (key) weeks.forEach(w => {
+    const hit = cache_().get('lines:' + w);
+    if (hit) { rows = rows.concat(JSON.parse(hit)); return; }
+    const parts = w.split('/'), q = 'year=' + parts[0] + (parts[1] === 'P' ? '&seasonType=postseason' : '&seasonType=regular&week=' + Number(parts[1]));
+    const res = UrlFetchApp.fetch('https://api.collegefootballdata.com/lines?' + q, {muteHttpExceptions: true, headers: {Authorization: 'Bearer ' + key}});
+    if (res.getResponseCode() !== 200) { problem = res.getResponseCode() === 401 ? 'The spread key was not accepted. Check it in League settings.' : 'Spreads are not available right now.'; return; }
+    const got = JSON.parse(res.getContentText()).map(g => {
+      const vals = (g.lines || []).map(l => l.spread).filter(v => v !== null && v !== undefined).map(Number).sort((a, b) => a - b);
+      return vals.length ? {home: g.homeTeam, away: g.awayTeam, spread: vals[Math.floor((vals.length - 1) / 2)]} : null;
+    }).filter(Boolean);
+    rows = rows.concat(got);
+    const text = JSON.stringify(got);
+    if (text.length < 95000) cache_().put('lines:' + w, text, 1800);
+  });
+  const by = {};
+  rows.forEach(x => { by[nameKey_(x.home)] = x; by[nameKey_(x.away)] = x; });
+  games.forEach(g => {
+    const h = nameKey_(g.home), a = nameKey_(g.away), x = by[h] || by[a];
+    if (!x) return;
+    const flipped = nameKey_(x.home) === a || nameKey_(x.away) === h;
+    g.line = spreadText_(g.home, g.away, flipped ? -Number(x.spread) : x.spread);
+  });
+  return problem;
+}
+
+/* ---------- practice season: real games replayed on the commissioner's say-so ---------- */
+function isPractice_(season) { return /practice/i.test(season); }
+function isTry_(games) { return games.length > 0 && games.every(g => /^try-/.test(g.gameId)); }
+function clearPractice_() {
+  const ids = read_('Slates').filter(s => isPractice_(s.season)).map(s => s.id);
+  ['Games', 'Picks'].forEach(t => remove_(t, x => ids.indexOf(x.slateId) >= 0));
+  remove_('Slates', s => ids.indexOf(s.id) >= 0);
+  remove_('Points', x => isPractice_(x.season));
+}
+
 /* ---------- locks and results ---------- */
 /** What counts for scoring: a commissioner override beats the scoreboard. */
 function eff_(g) {
@@ -156,6 +216,7 @@ function lockTime_(slate, games) {
 }
 function isLocked_(slate, games, now) {
   if (slate.lockedAt) return true;
+  if (isTry_(games)) return false;     // practice slates lock when the commissioner kicks them off
   if (games.some(g => g.state === 'in' || g.state === 'post')) return true;
   const t = lockTime_(slate, games);
   return !!t && now >= new Date(t).getTime();
@@ -169,7 +230,7 @@ function refreshAll_(force) {
   const all = read_('Games');
   const todo = slates.filter(s => {
     const g = all.filter(x => x.slateId === s.id);
-    if (!g.length || (!force && isDone_(g) && s.lockedAt)) return false;
+    if (!g.length || isTry_(g) || (!force && isDone_(g) && s.lockedAt)) return false;
     if (force) return true;
     if (cache_().get('fresh:' + s.id)) return false;
     return true;
@@ -407,7 +468,7 @@ const ADMIN = {
     const cfg = settings_(), games = read_('Games'), picks = read_('Picks'), now = Date.now();
     const players = read_('Players');
     return {
-      settings: cfg,
+      settings: cfg, practice: isPractice_(cfg.season), hasSpreadKey: !!PropertiesService.getScriptProperties().getProperty('spreadKey'),
       players: players.map(p => ({id: p.id, name: p.name, email: p.email, token: p.token, active: p.active === 'yes', admin: p.admin === 'yes', emailed: p.emailed})),
       slates: read_('Slates').filter(s => s.season === cfg.season).sort((a, b) => b.order - a.order).map(s => {
         const g = games.filter(x => x.slateId === s.id).sort((a, b) => a.pos - b.pos);
@@ -427,7 +488,9 @@ const ADMIN = {
     for (let d = Date.parse(q.from + 'T12:00:00Z'); d <= Date.parse(q.to + 'T12:00:00Z') && n < 21; d += 86400000, n++) weeksFor_(new Date(d).toISOString().slice(0, 10)).forEach(w => { weeks[w] = 1; });
     if (!n) fail_('Pick a start date that comes before the end date.');
     const games = fetchWeeks_(Object.keys(weeks)).filter(g => { const d = etDay_(new Date(g.kickoff)); return d >= q.from && d <= q.to; });
-    return {games: games.sort((a, b) => a.kickoff < b.kickoff ? -1 : 1)};
+    const problem = addSpreads_(games, Object.keys(weeks));
+    if (isPractice_(settings_().season)) games.forEach(g => Object.assign(g, {gameId: 'try-' + g.gameId, state: 'pre', detail: '', awayScore: '', homeScore: '', winner: ''}));
+    return {games: games.sort((a, b) => a.kickoff < b.kickoff ? -1 : 1), problem: problem};
   },
   saveSlate(q, me) {
     return locked_(() => {
@@ -520,8 +583,54 @@ const ADMIN = {
   saveSettings(q, me) {
     return locked_(() => {
       if (String(q.season || '').trim()) setSetting_('season', String(q.season).trim());
+      if (String(q.spreadKey || '').trim()) { PropertiesService.getScriptProperties().setProperty('spreadKey', String(q.spreadKey).trim().replace(/^Bearer\s+/i, '')); }
       if (String(q.league || '').trim()) setSetting_('league', String(q.league).trim());
       log_(me.name, 'Changed settings'); bump_();
+      return {};
+    });
+  },
+  practiceMode(q, me) {
+    return locked_(() => {
+      const cfg = settings_(), real = cfg.realSeason || cfg.season.replace(/ *practice */i, '');
+      clearPractice_();
+      setSetting_('realSeason', real);
+      setSetting_('season', q.on ? 'Practice' : real);
+      log_(me.name, q.on ? 'Started a practice season' : 'Ended practice'); bump_();
+      return {};
+    });
+  },
+  /** step: start = lock and fill in sample picks for everyone else; next = finish one game; all = finish every game */
+  practiceStep(q, me) {
+    return locked_(() => {
+      const s = read_('Slates').find(x => x.id === q.id), games = read_('Games').filter(g => g.slateId === q.id).sort((a, b) => a.pos - b.pos);
+      if (!s || !isTry_(games) || s.status !== 'open') fail_('That is not an open practice slate.');
+      if (q.step === 'start') {
+        const have = read_('Picks').filter(p => p.slateId === s.id).map(p => p.playerId);
+        append_('Picks', read_('Players').filter(p => p.active === 'yes' && p.id !== me.id && have.indexOf(p.id) < 0).map(p => {
+          const mix = games.map(g => [Math.random(), g.gameId + ':' + (Math.random() < 0.6 ? 'home' : 'away')]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+          return {slateId: s.id, playerId: p.id, updatedAt: new Date().toISOString(), by: 'practice', picks: mix.join(','), readable: 'Sample picks'};
+        }));
+        s.lockedAt = new Date().toISOString(); update_('Slates', s);
+      } else {
+        if (!s.lockedAt) fail_('Kick off the slate first.');
+        const left = games.filter(g => eff_(g).state === 'pre').slice(0, q.step === 'all' ? 99 : 1), weeks = {};
+        left.forEach(g => weeksFor_(etDay_(new Date(g.kickoff))).forEach(w => { weeks[w] = 1; }));
+        if (left.length) {
+          const real = fetchWeeks_(Object.keys(weeks));
+          left.forEach(g => {
+            const f = real.find(x => 'try-' + x.gameId === g.gameId);
+            if (f) update_('Games', Object.assign(g, {state: f.state, detail: f.detail, awayScore: f.awayScore, homeScore: f.homeScore, winner: f.winner}));
+          });
+        }
+      }
+      bump_();
+      return {};
+    });
+  },
+  saveLines(q) {
+    return locked_(() => {
+      remove_('Lines', x => x.week === q.week);
+      append_('Lines', (q.lines || []).map(x => ({week: q.week, home: x.home, away: x.away, spread: x.spread})));
       return {};
     });
   },
