@@ -488,7 +488,7 @@ function slateForm(s){
   app.replaceChildren(head(s ? 'Edit ' + s.name : 'New slate', null, h('button', {class:'btn alt', onclick:drawAdmin}, 'Back')), h('section', {class:'panel'},
     h('label', {class:'f'}, 'Slate name', name),
     s && s.locked ? h('div', {class:'row', style:'margin-top:14px'}, h('button', {class:'btn', onclick:save(false)}, 'Save name')) : [
-    h('div', {class:'row', style:'margin-top:14px;align-items:end'}, h('label', {class:'f'}, 'First day', from), h('label', {class:'f'}, 'Last day', to), h('button', {class:'btn', onclick:e => act(e.target, async () => { const r = await api('findGames', {from:from.value, to:to.value}); [...found.keys()].forEach(k => { if (!chosen.has(k)) found.delete(k); }); r.games.forEach(g => { if (!chosen.has(g.gameId)) found.set(g.gameId, Object.assign(g, {timeTbd:g.timeTbd === 'yes'})); }); paint(); if (!r.games.length) toast('ESPN lists no games on those days'); })}, 'Show games')),
+    h('div', {class:'row', style:'margin-top:14px;align-items:end'}, h('label', {class:'f'}, 'First day', from), h('label', {class:'f'}, 'Last day', to), h('button', {class:'btn', onclick:e => act(e.target, async () => { const r = await api('findGames', {from:from.value, to:to.value}); [...found.keys()].forEach(k => { if (!chosen.has(k)) found.delete(k); }); r.games.forEach(g => { if (!chosen.has(g.gameId)) found.set(g.gameId, Object.assign(g, {timeTbd:g.timeTbd === 'yes'})); }); paint(); if (!r.games.length) toast('No games are listed on those days'); })}, 'Show games')),
     h('div', {class:'row', style:'margin-top:14px'}, q, h('label', {class:'row'}, ranked, 'Ranked teams only')), list,
     h('div', {class:'row'}, count, s && s.status === 'open' ? h('button', {class:'btn', onclick:save(false)}, 'Save changes') : [h('button', {class:'btn alt', onclick:save(false)}, 'Save as draft'), h('button', {class:'btn', onclick:save(true)}, 'Open for picks')])]));
   paint(); tally(); window.scrollTo(0, 0);
@@ -503,7 +503,7 @@ function proxyPick(s){
     })}, 'Continue'), h('button', {class:'btn alt', onclick:close}, 'Cancel'))]);
 }
 function results(s){
-  modal('Fix a result', close => [h('p', {class:'muted'}, 'Scores come in automatically. Use this only when a result is wrong or a game is called off.'),
+  modal('Fix a result', close => [h('p', {class:'muted'}, 'Scores come in automatically. Use this when a result is wrong. If a game is called off, set it to No contest.'),
     h('div', {style:'max-height:55vh;overflow:auto'}, s.games.map(g => h('label', {class:'f item'}, g.away + ' at ' + g.home, h('select', {onchange:e => act(e.target, () => api('override', {slateId:s.id, gameId:g.gameId, value:e.target.value}), 'Result saved')},
       [['', 'Automatic'], ['away', g.away + ' won'], ['home', g.home + ' won'], ['void', 'No contest']].map(([v, t]) => h('option', {value:v, selected:(g.override || '') === v}, t)))))),
     h('button', {class:'btn', onclick:() => { close(); loadAdmin(); }}, 'Done')]);

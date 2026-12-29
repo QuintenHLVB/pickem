@@ -12,8 +12,9 @@ const TABS = {
   Points: ['season', 'label', 'order', 'playerId', 'points'],
   Log: ['when', 'who', 'what']
 };
-const ESPN = 'https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?groups=80&limit=300&dates=';
-const LIVE_SECONDS = 30, IDLE_SECONDS = 600;
+const FEED = 'https://ncaa-api.henrygd.me/scoreboard/football/fbs/';
+const LOGO = 'https://www.ncaa.com/sites/default/files/images/logos/schools/bgl/';
+const LIVE_SECONDS = 60, IDLE_SECONDS = 600;
 
 /* ---------- setup and menu ---------- */
 function onOpen() {
@@ -83,53 +84,66 @@ function token_(name) {
 }
 function fail_(msg, code) { const e = new Error(msg); e.code = code || 'BAD'; throw e; }
 
-/* ---------- ESPN ---------- */
-function etDay_(d) { return Utilities.formatDate(d, 'America/New_York', 'yyyyMMdd'); }
-function daysFor_(kickoffIso) {
-  const d = new Date(kickoffIso), out = [etDay_(d)];
-  if (Number(Utilities.formatDate(d, 'America/New_York', 'H')) < 6) out.push(etDay_(new Date(d.getTime() - 86400000)));
+/* ---------- scores: NCAA.com scoreboard, through the open ncaa-api project ---------- */
+function etDay_(d) { return Utilities.formatDate(d, 'America/New_York', 'yyyy-MM-dd'); }
+/** The feed is organized by season and week. Week 1 ends on Labor Day, and "P" holds the bowls and playoff. */
+function weeksFor_(day) {
+  const y = Number(day.slice(0, 4)), m = Number(day.slice(5, 7)), d = Date.parse(day + 'T12:00:00Z');
+  if (m < 7) return [(y - 1) + '/P'];
+  let labor = new Date(y + '-09-01T12:00:00Z');
+  while (labor.getUTCDay() !== 1) labor = new Date(labor.getTime() + 86400000);
+  const since = Math.round((d - labor.getTime()) / 86400000), n = since <= 0 ? 1 : Math.ceil(since / 7) + 1, out = [];
+  if (n <= 15) out.push(y + '/' + ('0' + n).slice(-2));
+  if (m === 12 && Number(day.slice(8)) >= 8) out.push(y + '/P');
   return out;
 }
-function fetchDays_(days) {
+function fetchWeeks_(weeks) {
   const seen = {}, out = [];
-  UrlFetchApp.fetchAll(days.map(d => ({url: ESPN + d, muteHttpExceptions: true}))).forEach(res => {
-    if (res.getResponseCode() !== 200) return;
-    (JSON.parse(res.getContentText()).events || []).forEach(ev => {
-      if (seen[ev.id]) return;
-      seen[ev.id] = 1;
-      const g = parseEvent_(ev);
-      if (g) out.push(g);
+  let good = 0, code = '';
+  weeks.forEach((w, i) => {
+    if (i) Utilities.sleep(400);     // the service allows three requests a second
+    const res = UrlFetchApp.fetch(FEED + w + '/all-conf', {muteHttpExceptions: true});
+    code = res.getResponseCode();
+    if (code !== 200) return;
+    good++;
+    (JSON.parse(res.getContentText()).games || []).forEach(x => {
+      const g = parseGame_(x.game);
+      if (g && !seen[g.gameId]) { seen[g.gameId] = 1; out.push(g); }
     });
   });
+  if (!good) fail_('The scoreboard is not answering right now (code ' + code + '). Try again in a few minutes.');
   return out;
 }
-function parseEvent_(ev) {
-  const c = ev.competitions && ev.competitions[0];
-  if (!c) return null;
-  const side = s => c.competitors.find(x => x.homeAway === s);
-  const a = side('away'), h = side('home');
-  if (!a || !h) return null;
-  const st = (c.status || ev.status).type, name = st.name || '';
-  const dead = /CANCEL|POSTPONE|NO_CONTEST/.test(name);
-  const state = dead ? 'void' : st.completed ? 'post' : (st.state === 'pre' ? 'pre' : 'in');
-  const rank = t => { const r = t.curatedRank && t.curatedRank.current; return r && r <= 25 ? r : ''; };
-  const pts = t => state === 'pre' || dead ? '' : (t.score || '0');
-  let winner = '';
-  if (state === 'post') winner = a.winner ? 'away' : h.winner ? 'home' : Number(a.score) > Number(h.score) ? 'away' : Number(h.score) > Number(a.score) ? 'home' : '';
-  const note = (c.notes || []).map(n => n.headline).filter(String)[0] || '';
-  const tv = (c.broadcasts || []).map(b => (b.names || []).join('/')).join('/');
-  const line = ((c.odds || []).filter(Boolean)[0] || {}).details || '';
+function fullName_(n) {
+  const known = {'Southern California': 'USC', 'Miami (FL)': 'Miami'};
+  if (known[n]) return known[n];
+  return n.replace(/ St\.$/, ' State').replace(/ Mich\.$/, ' Michigan').replace(/ Ky\.$/, ' Kentucky').replace(/ Tenn\.$/, ' Tennessee').replace(/ Ill\.$/, ' Illinois')
+    .replace(/^Fla\. /, 'Florida ').replace(/^Ga\. /, 'Georgia ').replace(/^La\. /, 'Louisiana ').replace(/ Ala\.$/, ' Alabama').replace(/ Miss\.$/, ' Miss');
+}
+function parseGame_(g) {
+  if (!g || !g.away || !g.home || !g.away.names.short || !g.home.names.short) return null;
+  const words = [g.gameState, g.finalMessage, g.currentPeriod, g.startTime].join(' ');
+  const dead = /cancel|postpone|no contest/i.test(words);
+  const state = dead ? 'void' : g.gameState === 'final' ? 'post' : g.gameState === 'live' ? 'in' : 'pre';
+  const tbd = !/\d/.test(g.startTime || '') || !Number(g.startTimeEpoch), d = (g.startDate || '').split('/');
+  if (tbd && d.length !== 3) return null;
+  const kickoff = tbd ? new Date(d[2] + '-' + d[0] + '-' + d[1] + 'T17:00:00Z') : new Date(Number(g.startTimeEpoch) * 1000);
+  const played = state === 'in' || state === 'post', a = Number(g.away.score), h = Number(g.home.score);
+  const nice = t => String(t || '').replace(/^FINAL/, 'Final').replace(/^HALF(TIME)?$/i, 'Halftime');
+  const side = t => ({name: fullName_(t.names.short), abbr: t.names.char6, logo: LOGO + t.names.seo + '.svg', rank: Number(t.rank) >= 1 && Number(t.rank) <= 25 ? t.rank : ''});
+  const A = side(g.away), H = side(g.home);
   return {
-    gameId: String(ev.id), kickoff: new Date(ev.date).toISOString(), timeTbd: c.timeValid === false ? 'yes' : '',
-    away: a.team.location || a.team.displayName, awayAbbr: a.team.abbreviation || '', awayLogo: a.team.logo || '', awayRank: rank(a),
-    home: h.team.location || h.team.displayName, homeAbbr: h.team.abbreviation || '', homeLogo: h.team.logo || '', homeRank: rank(h),
-    label: note, tv: tv, line: line, state: state, detail: dead ? (st.description || 'Canceled') : (st.shortDetail || ''),
-    awayScore: pts(a), homeScore: pts(h), winner: winner
+    gameId: String(g.gameID), kickoff: kickoff.toISOString(), timeTbd: tbd ? 'yes' : '',
+    away: A.name, awayAbbr: A.abbr, awayLogo: A.logo, awayRank: A.rank, home: H.name, homeAbbr: H.abbr, homeLogo: H.logo, homeRank: H.rank,
+    label: '', tv: g.network || '', line: '', state: state,
+    detail: dead ? 'No contest' : state === 'post' ? nice(g.finalMessage || 'Final') : state === 'in' ? (/half/i.test(g.currentPeriod) ? 'Halftime' : [g.contestClock, g.currentPeriod].filter(String).join(' ')) : '',
+    awayScore: played ? String(g.away.score || 0) : '', homeScore: played ? String(g.home.score || 0) : '',
+    winner: state !== 'post' ? '' : g.away.winner ? 'away' : g.home.winner ? 'home' : a > h ? 'away' : h > a ? 'home' : ''
   };
 }
 
 /* ---------- locks and results ---------- */
-/** What counts for scoring: a commissioner override beats ESPN. */
+/** What counts for scoring: a commissioner override beats the scoreboard. */
 function eff_(g) {
   if (g.override === 'void') return {state: 'void', winner: ''};
   if (g.override === 'away' || g.override === 'home') return {state: 'post', winner: g.override};
@@ -171,11 +185,11 @@ function refreshAll_(force) {
     });
     const ids = todo.map(s => s.id), rows = read_('Games').filter(g => ids.indexOf(g.slateId) >= 0);
     const days = {};
-    rows.filter(g => force || g.state !== 'post').forEach(g => daysFor_(g.kickoff).forEach(d => { days[d] = 1; }));
+    rows.filter(g => force || g.state !== 'post').forEach(g => weeksFor_(etDay_(new Date(g.kickoff))).forEach(d => { days[d] = 1; }));
     const list = Object.keys(days);
     let fresh = {};
     if (list.length) {
-      try { fetchDays_(list).forEach(g => { fresh[g.gameId] = g; }); } catch (err) { console.warn('ESPN did not answer: ' + err); }
+      try { fetchWeeks_(list).forEach(g => { fresh[g.gameId] = g; }); } catch (err) { console.warn('Scoreboard did not answer: ' + err); }
     }
     let changed = false;
     rows.forEach(g => {
@@ -408,11 +422,12 @@ const ADMIN = {
     };
   },
   findGames(q) {
-    const from = new Date(q.from + 'T12:00:00Z'), to = new Date(q.to + 'T12:00:00Z'), days = [];
-    for (let d = from; d <= to && days.length < 12; d = new Date(d.getTime() + 86400000)) days.push(Utilities.formatDate(d, 'UTC', 'yyyyMMdd'));
-    if (!days.length) fail_('Pick a start date that comes before the end date.');
-    const games = fetchDays_(days).sort((a, b) => a.kickoff < b.kickoff ? -1 : 1);
-    return {games: games};
+    const weeks = {};
+    let n = 0;
+    for (let d = Date.parse(q.from + 'T12:00:00Z'); d <= Date.parse(q.to + 'T12:00:00Z') && n < 21; d += 86400000, n++) weeksFor_(new Date(d).toISOString().slice(0, 10)).forEach(w => { weeks[w] = 1; });
+    if (!n) fail_('Pick a start date that comes before the end date.');
+    const games = fetchWeeks_(Object.keys(weeks)).filter(g => { const d = etDay_(new Date(g.kickoff)); return d >= q.from && d <= q.to; });
+    return {games: games.sort((a, b) => a.kickoff < b.kickoff ? -1 : 1)};
   },
   saveSlate(q, me) {
     return locked_(() => {
